@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'reopen_requests_screen.dart';
+
 class SalesDashboardScreen extends StatelessWidget {
   const SalesDashboardScreen({super.key});
 
@@ -10,22 +12,32 @@ class SalesDashboardScreen extends StatelessWidget {
         title: const Text('لوحة تحكم الإدارة (مؤقت)'),
         backgroundColor: Colors.blueAccent,
       ),
-      body: const Center(
+      body: Center(
         child: Padding(
-          padding: EdgeInsets.all(20.0),
+          padding: const EdgeInsets.all(20.0),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.dashboard, size: 80, color: Colors.blueAccent),
-              SizedBox(height: 20),
-              Text(
+              const Icon(Icons.dashboard, size: 80, color: Colors.blueAccent),
+              const SizedBox(height: 20),
+              const Text(
                 'تم تسجيل الدخول بنجاح كـ مشرف/مدير.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
-              Text(
+              const Text(
                 'هذه شاشة توجيه افتراضية.',
                 style: TextStyle(fontSize: 14, color: Colors.grey),
+              ),
+              const SizedBox(height: 24),
+              ElevatedButton.icon(
+                icon: const Icon(Icons.lock_open_outlined),
+                label: const Text('طلبات إعادة فتح اليوم'),
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const ReopenRequestsScreen()),
+                  );
+                },
               ),
             ],
           ),

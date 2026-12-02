@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:geolocator/geolocator.dart';
@@ -8,6 +9,7 @@ import 'package:http/http.dart' as http;
 /* permission_handler removed: location handled via geolocator only */
 import 'package:url_launcher/url_launcher.dart'; 
 import 'dart:convert';
+import 'dart:math';
 import '../../utils/firestore_helpers.dart';
 import '../../services/workday_auto_close_service.dart';
 import '../../services/workday_auto_close_policy.dart';
@@ -91,6 +93,10 @@ class _SalesRepHomeScreenState extends State<SalesRepHomeScreen> {
   // Guards for the finding in review: re-entrant day transitions, stale
   // briefing overwrite, silent briefing loss, and restart loss.
   bool _isDayTransitioning = false;
+  // True after the server answers requested/waiting: the button becomes a
+  // verdict check (same callable; the server stays the authority and a
+  // repeat tap is side-effect-free). Cleared on any terminal verdict.
+  bool _awaitingApproval = false;
   String? _briefingRequestedForLogId;
   Position? _lastBriefingFix;
   _QueuedBriefing? _queuedBriefing;
@@ -285,17 +291,26 @@ class _SalesRepHomeScreenState extends State<SalesRepHomeScreen> {
     try {
       Position position = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high);
       _lastStartFix = position;
-      await db.collection("daily_logs").add({
-        'repCode': repData!['repCode'],
-        'repName': repData!['fullname'],
-        'startTime': FieldValue.serverTimestamp(),
-        'status': "open",
+      // Phase3: server is the authority for workday open/reopen (island:
+      // cashback/workday-reopen, codebase `workday`). No direct daily_logs
+      // writes here — the Cloud Function enforces the auto-close counters,
+      // the manual-close refuse rule, and grant consumption atomically.
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('requestWorkdayReopen')
+          .call({
+        'requestId': _newRequestId(),
         'startLocation': {
           'lat': position.latitude,
           'lng': position.longitude,
         },
       });
-      await _checkDayStatus();
+      final data = Map<String, dynamic>.from(result.data as Map);
+      final shouldRefresh = _handleWorkdayVerdict(data);
+      // Refresh from the server only when a day may actually be open now;
+      // otherwise _checkDayStatus would wipe the verdict status message.
+      if (shouldRefresh) {
+        await _checkDayStatus();
+      }
     } catch (e) {
       _showSnackBar("❌ فشل تسجيل الموقع، حاول مرة أخرى");
     } finally {
@@ -324,6 +339,64 @@ class _SalesRepHomeScreenState extends State<SalesRepHomeScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  /// Idempotency key for requestWorkdayReopen (backend requestId contract:
+  /// [A-Za-z0-9_-]{1,128}). The server replays the recorded result on retry.
+  String _newRequestId() {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    final rnd = Random.secure();
+    final suffix = List.generate(16, (_) => chars[rnd.nextInt(chars.length)]).join();
+    return '${DateTime.now().millisecondsSinceEpoch}-$suffix';
+  }
+
+  /// Renders the SERVER verdict only — the UI never decides eligibility.
+  /// action: opened | requested | waiting | refused (+ reason).
+  /// Returns true when the caller should re-read the day status from the
+  /// server (a day may actually be open now).
+  bool _handleWorkdayVerdict(Map<String, dynamic> data) {
+    final action = data['action']?.toString();
+    final reason = data['reason']?.toString();
+    switch (action) {
+      case 'opened':
+        if (mounted) setState(() => _awaitingApproval = false);
+        _showSnackBar('✅ تم بدء يوم العمل');
+        return true;
+      case 'requested':
+        if (mounted) {
+          setState(() {
+            _statusMessage = '⏳ طلب إعادة الفتح بانتظار موافقة المشرف';
+            _awaitingApproval = true;
+          });
+        }
+        _showSnackBar('⏳ استنفدت الفتحتين المجانيتين اليوم — أُرسل طلب موافقة إلى المشرف');
+        break;
+      case 'waiting':
+        if (mounted) {
+          setState(() {
+            _statusMessage = '⏳ طلب إعادة الفتح بانتظار موافقة المشرف';
+            _awaitingApproval = true;
+          });
+        }
+        _showSnackBar('⏳ طلبك ما زال بانتظار موافقة المشرف');
+        break;
+      case 'refused':
+        if (mounted) setState(() => _awaitingApproval = false);
+        if (reason == 'rejected') {
+          if (mounted) setState(() => _statusMessage = '🚫 رفض المشرف طلب إعادة الفتح');
+          _showSnackBar('🚫 رفض المشرف طلب إعادة الفتح');
+        } else if (reason == 'already-open') {
+          _showSnackBar('ℹ️ يوم العمل مفتوح بالفعل');
+          return true;
+        } else {
+          _showSnackBar('❌ تعذّر بدء اليوم (${reason ?? 'unknown'}) — حاول لاحقًا');
+        }
+        break;
+      default:
+        if (mounted) setState(() => _awaitingApproval = false);
+        _showSnackBar('❌ رد غير متوقع من الخادم — حاول لاحقًا');
+    }
+    return false;
   }
 
   void _showSnackBar(String msg) {
@@ -711,7 +784,11 @@ class _SalesRepHomeScreenState extends State<SalesRepHomeScreen> {
       child: ElevatedButton.icon(
         onPressed: _isLoading ? null : _onWorkdayButton,
         icon: Icon(_isDayOpen ? Icons.stop_rounded : Icons.play_arrow_rounded, size: 28),
-        label: Text(_isDayOpen ? "إنهاء وردية العمل" : "بدء يوم عمل جديد", style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        label: Text(
+            _isDayOpen
+                ? "إنهاء وردية العمل"
+                : (_awaitingApproval ? "التحقق من موافقة المشرف" : "بدء يوم عمل جديد"),
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         style: ElevatedButton.styleFrom(
           backgroundColor: _isDayOpen ? kErrorColor : kSuccessColor,
           foregroundColor: Colors.white,
